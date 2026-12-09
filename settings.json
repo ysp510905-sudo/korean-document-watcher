@@ -1,0 +1,5 @@
+{
+  "input_folder": "inbox",
+  "output_folder": "results",
+  "model": "qwen3:8b"
+}
