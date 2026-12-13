@@ -16,6 +16,7 @@ from translation import DEFAULT_MODEL, TranslationError, process_document
 
 
 RESULT_SUFFIX = ".한국어.txt"
+LAYOUT_EXTENSIONS = {".pdf", ".docx"}
 POLL_SECONDS = 2
 QUIET_SECONDS = 4
 RETRY_SECONDS = 15
@@ -93,6 +94,28 @@ def fingerprint(path):
     return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
 
 
+def result_name(path):
+    if path.suffix.lower() in LAYOUT_EXTENSIONS:
+        return f"{path.stem}_한국어{path.suffix}"
+    return path.name + RESULT_SUFFIX
+
+
+def translate_snapshot(snapshot, target, name, model):
+    suffix = snapshot.suffix.lower()
+    if suffix == ".pdf":
+        from pdf_layout import translate_pdf
+
+        translate_pdf(snapshot, target, model, log)
+    elif suffix == ".docx":
+        from word_layout import translate_docx
+
+        translate_docx(snapshot, target, model, log)
+    else:
+        translation, summary = process_document(extract_text(snapshot), model, log)
+        content = f"원본 파일  {name}\n\n한국어 요약\n==========\n{summary}\n\n전체 한국어 번역\n================\n{translation}\n"
+        target.write_text(content, encoding="utf-8-sig")
+
+
 def run_watcher(inbox, results, model):
     state_path = results / ".watcher-state.json"
     completed = read_state(state_path)
@@ -125,31 +148,30 @@ def run_watcher(inbox, results, model):
                 if previous != stamp:
                     observed[name] = stamp, now
                     continue
-                target = results / (name + RESULT_SUFFIX)
+                target = results / result_name(path)
                 record = [stamp, model, str(path)]
                 if completed.get(name) == record and target.is_file():
                     continue
                 if rejected.get(name) == stamp or now - since < QUIET_SECONDS or now < retry_at:
                     continue
                 log(f"처리 시작  {name}")
-                with tempfile.TemporaryDirectory(prefix="korean-doc-") as directory:
+                with tempfile.TemporaryDirectory(prefix=".korean-doc-", dir=results) as directory:
                     snapshot = Path(directory) / ("source" + path.suffix)
+                    candidate = Path(directory) / ("translated" + target.suffix)
                     shutil.copyfile(path, snapshot)
                     if fingerprint(path) != stamp:
                         continue
                     try:
-                        text = extract_text(snapshot)
+                        translate_snapshot(snapshot, candidate, name, model)
                     except DocumentError as error:
                         if fingerprint(path) == stamp:
                             rejected[name] = stamp
                             log(f"문서 확인 필요  {name}  |  {error}")
                         continue
-                translation, summary = process_document(text, model, log)
-                if fingerprint(path) != stamp:
-                    log(f"원본이 변경되어 다시 처리합니다. {name}")
-                    continue
-                content = f"원본 파일  {name}\n\n한국어 요약\n==========\n{summary}\n\n전체 한국어 번역\n================\n{translation}\n"
-                atomic_write(target, content, encoding="utf-8-sig")
+                    if fingerprint(path) != stamp:
+                        log(f"원본이 변경되어 다시 처리합니다. {name}")
+                        continue
+                    candidate.replace(target)
                 updated = {**completed, name: record}
                 atomic_write(state_path, json.dumps(updated, ensure_ascii=False, indent=2))
                 completed = updated
@@ -180,6 +202,9 @@ def main():
             run_watcher(inbox, results, model)
     except KeyboardInterrupt:
         log("폴더 감시를 종료했습니다.")
+    except ImportError as error:
+        log(f"실행에 필요한 패키지가 없습니다. setup.cmd를 다시 실행해 주세요. {error}")
+        return 1
     except (OSError, ValueError, UnicodeError) as error:
         log(f"실행 오류  {error}")
         return 1

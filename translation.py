@@ -194,7 +194,10 @@ def process_document(
         report(f"번역 중 ({index}/{len(source_parts)})")
         translated.append(_translate(model, part))
     translation = "\n\n".join(translated)
+    return translation, _summarize_document(model, translation, report)
 
+
+def _summarize_document(model: str, translation: str, report: Callable[[str], None]) -> str:
     parts = list(_chunks(translation, _SUMMARY_BYTES))
     level = 1
     while len(parts) > 1:
@@ -207,4 +210,56 @@ def process_document(
         parts = ["\n\n".join(notes[i:i + 2]) for i in range(0, len(notes), 2)]
         level += 1
     report("최종 요약 작성 중")
-    return translation, _summary(model, parts[0], final=True)
+    return _summary(model, parts[0], final=True)
+
+
+def _translate_batch(model: str, sources: list[str]) -> list[str]:
+    if len(sources) == 1:
+        return ["\n\n".join(_translate(model, part) for part in _chunks(sources[0], _TRANSLATE_BYTES))]
+    data = json.dumps(dict(enumerate(sources)), ensure_ascii=False)
+    instruction = (
+        _TRANSLATE + " The input is a JSON object of numbered document sections. "
+        "Translate each value separately and return only one valid JSON object "
+        "with exactly the same keys. Do not combine or omit any values."
+    )
+    try:
+        raw = _chat(model, instruction, data, 4000)
+        result = json.loads(raw)
+        keys = [str(index) for index in range(len(sources))]
+        if isinstance(result, dict) and result.keys() == set(keys):
+            values = [result[key] for key in keys]
+            if all(isinstance(value, str) and value.strip() for value in values):
+                return [value.strip() for value in values]
+    except (_GenerationLimit, json.JSONDecodeError):
+        pass
+    midpoint = len(sources) // 2
+    return _translate_batch(model, sources[:midpoint]) + _translate_batch(model, sources[midpoint:])
+
+
+def process_sections(
+    sections: list[str],
+    model: str,
+    report: Callable[[str], None],
+) -> tuple[list[str], str]:
+    """Translate independent regions in order and summarize the combined text."""
+    if not sections:
+        raise TranslationError("번역할 텍스트가 없습니다.")
+    _check_local_model(model)
+    batches = []
+    batch = []
+    size = 0
+    for section in sections:
+        cost = len(json.dumps(section, ensure_ascii=False).encode("utf-8")) + 14
+        if batch and (size + cost > _TRANSLATE_BYTES or len(batch) >= 24):
+            batches.append(batch)
+            batch = []
+            size = 0
+        batch.append(section)
+        size += cost
+    if batch:
+        batches.append(batch)
+    translated = []
+    for index, batch in enumerate(batches, 1):
+        report(f"번역 중 ({index}/{len(batches)})")
+        translated.extend(_translate_batch(model, batch))
+    return translated, _summarize_document(model, "\n\n".join(translated), report)

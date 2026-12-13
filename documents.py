@@ -5,7 +5,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
-from pypdf import PdfReader
+from pypdf import PasswordType, PdfReader
+from pypdf.constants import UserAccessPermissions
+from pypdf.errors import DependencyError
 
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".docx"}
@@ -78,13 +80,27 @@ def _read_docx(path: Path) -> str:
     return _word_text(body, namespace)
 
 
+def open_pdf_for_extraction(stream):
+    try:
+        reader = PdfReader(stream)
+        if reader.is_encrypted:
+            if reader.decrypt("") == PasswordType.NOT_DECRYPTED:
+                raise DocumentError("PDF를 열려면 비밀번호가 필요합니다. 잠금이 해제된 사본을 넣어 주세요.")
+            if reader.are_permissions_valid is False:
+                raise DocumentError("PDF의 추출 권한 정보를 확인할 수 없습니다. 원본 제공자에게 사본을 요청하세요.")
+            permissions = reader.user_access_permissions
+            if permissions is None or not (permissions & UserAccessPermissions.EXTRACT):
+                raise DocumentError("PDF에서 텍스트 복사·추출이 제한되어 있습니다. 원본 제공자에게 추출이 허용된 사본을 요청하세요.")
+        return reader
+    except DependencyError as exc:
+        raise DocumentError("이 PDF의 암호화 형식을 읽는 데 필요한 패키지가 없습니다. setup.cmd를 다시 실행해 주세요.") from exc
+
+
 def _read_pdf(path: Path) -> str:
     pages = []
     with path.open("rb") as stream:
         try:
-            reader = PdfReader(stream)
-            if reader.is_encrypted:
-                raise DocumentError("암호화된 PDF입니다. 암호를 해제한 사본을 넣어 주세요.")
+            reader = open_pdf_for_extraction(stream)
             for number, page in enumerate(reader.pages, start=1):
                 text = (page.extract_text() or "").strip()
                 if text:
